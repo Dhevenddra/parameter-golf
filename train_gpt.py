@@ -19,6 +19,12 @@ import uuid
 import zlib
 from pathlib import Path
 
+try:
+    import zstandard as zstd
+    _USE_ZSTD = True
+except ImportError:
+    _USE_ZSTD = False
+
 import numpy as np
 import sentencepiece as spm
 import torch
@@ -49,26 +55,34 @@ class Hyperparameters:
     val_batch_size = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
     val_loss_every = int(os.environ.get("VAL_LOSS_EVERY", 1000))
     train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 200))
+    # Sliding window stride for evaluation. Each window scores only the last `stride`
+    # tokens, so every token (except the very first window) gets near-full context.
+    # stride=0 means non-overlapping (baseline behavior). stride=64 gives ~0.03 bpb free.
+    val_sliding_stride = int(os.environ.get("VAL_SLIDING_STRIDE", 64))
 
     # Training length.
     iterations = int(os.environ.get("ITERATIONS", 20000))
-    warmdown_iters = int(os.environ.get("WARMDOWN_ITERS", 1200))
+    warmdown_iters = int(os.environ.get("WARMDOWN_ITERS", 1600))
     warmup_steps = int(os.environ.get("WARMUP_STEPS", 20))
     train_batch_tokens = int(os.environ.get("TRAIN_BATCH_TOKENS", 524_288))
-    train_seq_len = int(os.environ.get("TRAIN_SEQ_LEN", 1024))
+    train_seq_len = int(os.environ.get("TRAIN_SEQ_LEN", 2048))
     max_wallclock_seconds = float(os.environ.get("MAX_WALLCLOCK_SECONDS", 600.0))
     qk_gain_init = float(os.environ.get("QK_GAIN_INIT", 1.5))
 
     # Model shape.
     vocab_size = int(os.environ.get("VOCAB_SIZE", 1024))
-    num_layers = int(os.environ.get("NUM_LAYERS", 9))
+    num_layers = int(os.environ.get("NUM_LAYERS", 11))
     num_kv_heads = int(os.environ.get("NUM_KV_HEADS", 4))
     model_dim = int(os.environ.get("MODEL_DIM", 512))
     num_heads = int(os.environ.get("NUM_HEADS", 8))
-    mlp_mult = int(os.environ.get("MLP_MULT", 2))
+    mlp_mult = int(os.environ.get("MLP_MULT", 3))
     tie_embeddings = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
     rope_base = float(os.environ.get("ROPE_BASE", 10000.0))
     logit_softcap = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
+    # BigramHash: number of hash buckets and embedding dimension.
+    # 0 buckets = disabled. 4096 × 64 confirmed useful for tight size budgets.
+    bigram_hash_buckets = int(os.environ.get("BIGRAM_HASH_BUCKETS", 4096))
+    bigram_hash_dim = int(os.environ.get("BIGRAM_HASH_DIM", 64))
 
     # Optimizer hyperparameters.
     embed_lr = float(os.environ.get("EMBED_LR", 0.6))
@@ -85,6 +99,12 @@ class Hyperparameters:
     beta2 = float(os.environ.get("BETA2", 0.95))
     adam_eps = float(os.environ.get("ADAM_EPS", 1e-8))
     grad_clip_norm = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
+    weight_decay = float(os.environ.get("WEIGHT_DECAY", 0.04))
+    # INT6 QAT: start fake-quantizing MLP weights after this fraction of training.
+    # 0.0 = from the start, 1.0 = never. 0.15 confirmed best by top PR (#1).
+    qat_start_frac = float(os.environ.get("QAT_START_FRAC", 0.15))
+    # EMA decay for weight averaging. 0.0 = disabled. 0.997 confirmed by top PRs.
+    ema_decay = float(os.environ.get("EMA_DECAY", 0.997))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -110,10 +130,10 @@ def zeropower_via_newtonschulz5(G: Tensor, steps: int = 10, eps: float = 1e-7) -
 
 
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr: float, momentum: float, backend_steps: int, nesterov: bool = True):
+    def __init__(self, params, lr: float, momentum: float, backend_steps: int, nesterov: bool = True, weight_decay: float = 0.0):
         super().__init__(
             params,
-            dict(lr=lr, momentum=momentum, backend_steps=backend_steps, nesterov=nesterov),
+            dict(lr=lr, momentum=momentum, backend_steps=backend_steps, nesterov=nesterov, weight_decay=weight_decay),
         )
 
     @torch.no_grad()
@@ -135,6 +155,7 @@ class Muon(torch.optim.Optimizer):
             momentum = group["momentum"]
             backend_steps = group["backend_steps"]
             nesterov = group["nesterov"]
+            wd = group["weight_decay"]
 
             total_params = sum(int(p.numel()) for p in params)
             updates_flat = torch.zeros(total_params, device=params[0].device, dtype=torch.bfloat16)
@@ -163,13 +184,41 @@ class Muon(torch.optim.Optimizer):
             for p in params:
                 g = updates_flat[curr : curr + p.numel()].view_as(p).to(dtype=p.dtype)
                 p.add_(g, alpha=-lr)
+                # Decoupled weight decay: shrink weights toward zero each step.
+                if wd > 0:
+                    p.mul_(1.0 - lr * wd)
                 curr += p.numel()
 
         return loss
 
 
 # -----------------------------
-# TOKENIZER-AGNOSTIC EVALUATION SETUP 
+# INT6 QAT (QUANTIZATION-AWARE TRAINING)
+# -----------------------------
+#
+# During training, we "fake quantize" MLP weights to int6 range [-31, 31].
+# The forward pass sees quantized weights (simulating what inference will use),
+# but backprop uses STE (Straight-Through Estimator) — gradients flow through
+# the rounding as if it didn't happen, so the optimizer can still adjust weights.
+
+INT6_RANGE = 31  # int6 values: -31 to +31
+
+def fake_quantize_int6_per_row(w: Tensor) -> Tensor:
+    """STE fake-quantize a 2D weight to int6 per-row. Returns same dtype as input."""
+    with torch.no_grad():
+        abs_max = w.abs().amax(dim=1, keepdim=True).clamp_min(1e-8)
+        scale = abs_max / INT6_RANGE
+        w_q = (w / scale).round().clamp(-INT6_RANGE, INT6_RANGE) * scale
+    # STE: forward uses quantized, backward uses original gradient
+    return w + (w_q - w).detach()
+
+
+# Global flag toggled by the training loop when QAT should activate.
+_qat_enabled = False
+
+
+# -----------------------------
+# TOKENIZER-AGNOSTIC EVALUATION SETUP
 # -----------------------------
 #
 # It's common for small models have a large fraction of their parameters be embeddings, since the 2 * d_model * d_vocab vectors can be gigantic.
@@ -227,19 +276,74 @@ def eval_val(
     base_bytes_lut: Tensor,
     has_leading_space_lut: Tensor,
     is_boundary_token_lut: Tensor,
+    base_model: nn.Module | None = None,
 ) -> tuple[float, float]:
     # Validation computes two metrics:
     # - val_loss: token cross-entropy (natural log)
     # - val_bpb: tokenizer-agnostic compression metric used by the challenge
+    stride = args.val_sliding_stride
+    seq_len = args.train_seq_len
+
+    # --- Sliding window evaluation ---
+    # Each window is seq_len tokens. We advance by `stride` tokens each step.
+    # Only the last `stride` tokens in each window are scored (they have near-full context).
+    # For the first window, all tokens are scored (no prior context available).
+    if stride > 0 and base_model is not None:
+        total_tokens = val_tokens.numel() - 1  # -1 because we need (x, y) pairs
+        # Build window start positions for this rank
+        all_starts = list(range(0, total_tokens - seq_len + 1, stride))
+        # Distribute windows across ranks
+        rank_starts = all_starts[rank::world_size]
+
+        val_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+        val_token_count = torch.zeros((), device=device, dtype=torch.float64)
+        val_byte_count = torch.zeros((), device=device, dtype=torch.float64)
+
+        base_model.eval()
+        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+            for win_start in rank_starts:
+                win_end = win_start + seq_len
+                tokens = val_tokens[win_start : win_end + 1].to(device=device, dtype=torch.int64)
+                x = tokens[:-1].unsqueeze(0)  # [1, seq_len]
+                y = tokens[1:].unsqueeze(0)   # [1, seq_len]
+                # Per-token loss: [1, seq_len]
+                per_tok_loss = base_model.forward_per_token_loss(x, y)
+                # Score only the last `stride` tokens (or all tokens for the first window)
+                if win_start == 0:
+                    score_from = 0
+                else:
+                    score_from = seq_len - stride
+                scored_loss = per_tok_loss[0, score_from:]
+                scored_x = x[0, score_from:]
+                scored_y = y[0, score_from:]
+                val_loss_sum += scored_loss.to(torch.float64).sum()
+                val_token_count += scored_loss.numel()
+                # Byte accounting for bpb
+                token_bytes = base_bytes_lut[scored_y].to(dtype=torch.int16)
+                token_bytes += (has_leading_space_lut[scored_y] & ~is_boundary_token_lut[scored_x]).to(dtype=torch.int16)
+                val_byte_count += token_bytes.to(torch.float64).sum()
+
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(val_loss_sum, op=dist.ReduceOp.SUM)
+            dist.all_reduce(val_token_count, op=dist.ReduceOp.SUM)
+            dist.all_reduce(val_byte_count, op=dist.ReduceOp.SUM)
+
+        val_loss = val_loss_sum / val_token_count
+        bits_per_token = val_loss.item() / math.log(2.0)
+        tokens_per_byte = val_token_count.item() / val_byte_count.item()
+        base_model.train()
+        return float(val_loss.item()), float(bits_per_token * tokens_per_byte)
+
+    # --- Baseline non-overlapping evaluation (stride=0 or no base_model) ---
     local_batch_tokens = args.val_batch_size // (world_size * grad_accum_steps)
-    if local_batch_tokens < args.train_seq_len:
+    if local_batch_tokens < seq_len:
         raise ValueError(
             "VAL_BATCH_SIZE must provide at least one sequence per rank; "
             f"got VAL_BATCH_SIZE={args.val_batch_size}, WORLD_SIZE={world_size}, "
-            f"GRAD_ACCUM_STEPS={grad_accum_steps}, TRAIN_SEQ_LEN={args.train_seq_len}"
+            f"GRAD_ACCUM_STEPS={grad_accum_steps}, TRAIN_SEQ_LEN={seq_len}"
         )
-    local_batch_seqs = local_batch_tokens // args.train_seq_len
-    total_seqs = (val_tokens.numel() - 1) // args.train_seq_len
+    local_batch_seqs = local_batch_tokens // seq_len
+    total_seqs = (val_tokens.numel() - 1) // seq_len
     seq_start = (total_seqs * rank) // world_size
     seq_end = (total_seqs * (rank + 1)) // world_size
     val_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
@@ -250,11 +354,11 @@ def eval_val(
     with torch.inference_mode():
         for batch_seq_start in range(seq_start, seq_end, local_batch_seqs):
             batch_seq_end = min(batch_seq_start + local_batch_seqs, seq_end)
-            raw_start = batch_seq_start * args.train_seq_len
-            raw_end = batch_seq_end * args.train_seq_len + 1
+            raw_start = batch_seq_start * seq_len
+            raw_end = batch_seq_end * seq_len + 1
             local = val_tokens[raw_start:raw_end].to(device=device, dtype=torch.int64, non_blocking=True)
-            x = local[:-1].reshape(-1, args.train_seq_len)
-            y = local[1:].reshape(-1, args.train_seq_len)
+            x = local[:-1].reshape(-1, seq_len)
+            y = local[1:].reshape(-1, seq_len)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
                 batch_loss = model(x, y).detach()
             batch_token_count = float(y.numel())
@@ -302,6 +406,10 @@ INT8_KEEP_FLOAT_FP32_NAME_PATTERNS = tuple(
     if pattern
 )
 INT8_KEEP_FLOAT_MAX_NUMEL = 65_536
+# Keep embeddings in fp16 instead of quantizing to int8.
+# Embeddings are lookup tables — quantization error goes straight into the model
+# input with no averaging, so fp16 gives ~0.005 bpb improvement for ~0.5MB cost.
+INT8_KEEP_FP16_NAME_PATTERNS = ("tok_emb",)
 INT8_KEEP_FLOAT_STORE_DTYPE = torch.float16
 INT8_PER_ROW_SCALE_DTYPE = torch.float16
 INT8_CLIP_PERCENTILE = 99.99984
@@ -318,7 +426,10 @@ def keep_float_tensor(name: str, t: Tensor, passthrough_orig_dtypes: dict[str, s
         return t.to(dtype=INT8_KEEP_FLOAT_STORE_DTYPE).contiguous()
     return t
 
-def quantize_float_tensor(t: Tensor) -> tuple[Tensor, Tensor]:
+def quantize_float_tensor(t: Tensor, bit_width: int = 8) -> tuple[Tensor, Tensor]:
+    """Quantize a float tensor to int8 or int6 (stored in int8 container).
+    bit_width=8: range [-127, 127]. bit_width=6: range [-31, 31]."""
+    qmax = 127 if bit_width == 8 else INT6_RANGE
     t32 = t.float()
     if t32.ndim == 2:
         # Matrices get one scale per row, which usually tracks output-channel
@@ -329,14 +440,14 @@ def quantize_float_tensor(t: Tensor) -> tuple[Tensor, Tensor]:
             else torch.empty((t32.shape[0],), dtype=torch.float32)
         )
         clipped = torch.maximum(torch.minimum(t32, clip_abs[:, None]), -clip_abs[:, None])
-        scale = (clip_abs / 127.0).clamp_min(1.0 / 127.0)
-        q = torch.clamp(torch.round(clipped / scale[:, None]), -127, 127).to(torch.int8).contiguous()
+        scale = (clip_abs / float(qmax)).clamp_min(1.0 / float(qmax))
+        q = torch.clamp(torch.round(clipped / scale[:, None]), -qmax, qmax).to(torch.int8).contiguous()
         return q, scale.to(dtype=INT8_PER_ROW_SCALE_DTYPE).contiguous()
 
     # Vectors / scalars use a simpler per-tensor scale.
     clip_abs = float(torch.quantile(t32.abs().flatten(), INT8_CLIP_Q).item()) if t32.numel() else 0.0
-    scale = torch.tensor(clip_abs / 127.0 if clip_abs > 0 else 1.0, dtype=torch.float32)
-    q = torch.clamp(torch.round(torch.clamp(t32, -clip_abs, clip_abs) / scale), -127, 127).to(torch.int8).contiguous()
+    scale = torch.tensor(clip_abs / float(qmax) if clip_abs > 0 else 1.0, dtype=torch.float32)
+    q = torch.clamp(torch.round(torch.clamp(t32, -clip_abs, clip_abs) / scale), -qmax, qmax).to(torch.int8).contiguous()
     return q, scale
 
 def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
@@ -370,16 +481,20 @@ def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
 
         # Small float tensors are cheap enough to keep directly. We still downcast
         # fp32/bf16 passthrough tensors to fp16 so metadata does not dominate size.
-        if t.numel() <= INT8_KEEP_FLOAT_MAX_NUMEL:
+        # Also keep explicitly named tensors (e.g. embeddings) in fp16.
+        if t.numel() <= INT8_KEEP_FLOAT_MAX_NUMEL or any(p in name for p in INT8_KEEP_FP16_NAME_PATTERNS):
             kept = keep_float_tensor(name, t, passthrough_orig_dtypes)
             passthrough[name] = kept
             stats["int8_payload_bytes"] += tensor_nbytes(kept)
             continue
 
         stats["num_float_tensors"] += 1
-        q, s = quantize_float_tensor(t)
+        # Use int6 for MLP weights (trained with QAT), int8 for attention weights.
+        is_mlp = "mlp.fc" in name or "mlp.proj" in name
+        bit_width = 6 if is_mlp else 8
+        q, s = quantize_float_tensor(t, bit_width=bit_width)
         if s.ndim > 0:
-            qmeta[name] = {"scheme": "per_row", "axis": 0}
+            qmeta[name] = {"scheme": "per_row", "axis": 0, "bit_width": bit_width}
         quantized[name] = q
         scales[name] = s
         dtypes[name] = str(t.dtype).removeprefix("torch.")
@@ -613,8 +728,15 @@ class MLP(nn.Module):
         self.proj._zero_init = True
 
     def forward(self, x: Tensor) -> Tensor:
-        x = torch.relu(self.fc(x))
-        return self.proj(x.square())
+        fc_w = self.fc.weight.to(x.dtype)
+        proj_w = self.proj.weight.to(x.dtype)
+        # During QAT, fake-quantize MLP weights to int6 so the model learns
+        # representations that survive post-training quantization.
+        if _qat_enabled and self.training:
+            fc_w = fake_quantize_int6_per_row(fc_w)
+            proj_w = fake_quantize_int6_per_row(proj_w)
+        x = torch.relu(F.linear(x, fc_w))
+        return F.linear(x.square(), proj_w)
 
 
 class Block(nn.Module):
@@ -645,6 +767,24 @@ class Block(nn.Module):
         return x
 
 
+class BigramHash(nn.Module):
+    """Hash-based bigram embeddings. Maps (prev_token, current_token) pairs to a
+    learned embedding via a hash table, then projects to model dimension."""
+    def __init__(self, num_buckets: int, hash_dim: int, model_dim: int):
+        super().__init__()
+        self.num_buckets = num_buckets
+        self.table = nn.Embedding(num_buckets, hash_dim)
+        self.proj = CastedLinear(hash_dim, model_dim, bias=False)
+        nn.init.normal_(self.table.weight, std=0.01)
+        nn.init.zeros_(self.proj.weight)
+
+    def forward(self, prev_ids: Tensor, curr_ids: Tensor) -> Tensor:
+        # Simple hash: combine prev and current token IDs into a bucket index.
+        # Use a large prime to mix bits, mod by num_buckets.
+        hash_ids = ((prev_ids.long() * 8191 + curr_ids.long()) % self.num_buckets).long()
+        return self.proj(self.table(hash_ids))
+
+
 class GPT(nn.Module):
     def __init__(
         self,
@@ -659,6 +799,8 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        bigram_hash_buckets: int = 0,
+        bigram_hash_dim: int = 64,
     ):
         super().__init__()
         if logit_softcap <= 0.0:
@@ -667,6 +809,7 @@ class GPT(nn.Module):
         self.tied_embed_init_std = tied_embed_init_std
         self.logit_softcap = logit_softcap
         self.tok_emb = nn.Embedding(vocab_size, model_dim)
+        self.bigram = BigramHash(bigram_hash_buckets, bigram_hash_dim, model_dim) if bigram_hash_buckets > 0 else None
         self.num_encoder_layers = num_layers // 2
         self.num_decoder_layers = num_layers - self.num_encoder_layers
         self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
@@ -699,6 +842,10 @@ class GPT(nn.Module):
 
     def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
+        if self.bigram is not None:
+            # prev_ids: for position i, the token at position i-1. Position 0 uses 0.
+            prev_ids = F.pad(input_ids[:, :-1], (1, 0), value=0)
+            x = x + self.bigram(prev_ids, input_ids)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
         skips: list[Tensor] = []
@@ -722,6 +869,39 @@ class GPT(nn.Module):
             logits_proj = self.lm_head(x)
         logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
         return F.cross_entropy(logits.float(), targets, reduction="mean")
+
+    @torch.no_grad()
+    def forward_per_token_loss(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
+        """Return per-token cross-entropy (shape: [batch, seq_len]) for sliding window eval.
+        Not compiled — used only at validation time."""
+        bsz, seq_len = input_ids.shape
+        x = self.tok_emb(input_ids)
+        if self.bigram is not None:
+            prev_ids = F.pad(input_ids[:, :-1], (1, 0), value=0)
+            x = x + self.bigram(prev_ids, input_ids)
+        x = F.rms_norm(x, (x.size(-1),))
+        x0 = x
+        skips: list[Tensor] = []
+        for i in range(self.num_encoder_layers):
+            x = self.blocks[i](x, x0)
+            skips.append(x)
+        for i in range(self.num_decoder_layers):
+            if skips:
+                x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
+            x = self.blocks[self.num_encoder_layers + i](x, x0)
+        x = self.final_norm(x)
+        if self.tie_embeddings:
+            logits_proj = F.linear(x, self.tok_emb.weight)
+        else:
+            logits_proj = self.lm_head(x)
+        logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
+        # Per-token loss: [batch, seq_len]
+        loss = F.cross_entropy(
+            logits.reshape(-1, logits.size(-1)).float(),
+            target_ids.reshape(-1),
+            reduction="none",
+        )
+        return loss.reshape(bsz, seq_len)
 
 
 # -----------------------------
@@ -835,6 +1015,8 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        bigram_hash_buckets=args.bigram_hash_buckets,
+        bigram_hash_dim=args.bigram_hash_dim,
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
@@ -854,6 +1036,9 @@ def main() -> None:
         for name, p in block_named_params
         if p.ndim == 2 and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
     ]
+    # Include bigram projection in Muon-optimized matrix params.
+    if base_model.bigram is not None:
+        matrix_params.append(base_model.bigram.proj.weight)
     scalar_params = [
         p
         for name, p in block_named_params
@@ -861,9 +1046,13 @@ def main() -> None:
     ]
     if base_model.skip_weights.numel() > 0:
         scalar_params.append(base_model.skip_weights)
+    # Bigram hash table is an embedding — optimize with Adam alongside token embeddings.
+    embed_params = [base_model.tok_emb.weight]
+    if base_model.bigram is not None:
+        embed_params.append(base_model.bigram.table.weight)
     token_lr = args.tied_embed_lr if args.tie_embeddings else args.embed_lr
     optimizer_tok = torch.optim.Adam(
-        [{"params": [base_model.tok_emb.weight], "lr": token_lr, "base_lr": token_lr}],
+        [{"params": embed_params, "lr": token_lr, "base_lr": token_lr}],
         betas=(args.beta1, args.beta2),
         eps=args.adam_eps,
         fused=True,
@@ -873,6 +1062,7 @@ def main() -> None:
         lr=args.matrix_lr,
         momentum=args.muon_momentum,
         backend_steps=args.muon_backend_steps,
+        weight_decay=args.weight_decay,
     )
     for group in optimizer_muon.param_groups:
         group["base_lr"] = args.matrix_lr
@@ -908,6 +1098,13 @@ def main() -> None:
         f"max_wallclock_seconds:{args.max_wallclock_seconds:.3f}"
     )
     log0(f"seed:{args.seed}")
+
+    # EMA: maintain an exponential moving average of model weights.
+    # We keep a separate copy of all parameters on the same device.
+    ema_params: dict[str, Tensor] | None = None
+    if args.ema_decay > 0:
+        ema_params = {name: p.detach().clone() for name, p in base_model.named_parameters()}
+        log0(f"ema:enabled decay={args.ema_decay}")
 
     # -----------------------------
     # DATA LOADER & MODEL WARMUP
@@ -988,6 +1185,7 @@ def main() -> None:
                 base_bytes_lut,
                 has_leading_space_lut,
                 is_boundary_token_lut,
+                base_model=base_model,
             )
             log0(
                 f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
@@ -1005,6 +1203,18 @@ def main() -> None:
             break
 
         elapsed_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
+
+        # Enable INT6 QAT after qat_start_frac of estimated total steps.
+        global _qat_enabled
+        if args.qat_start_frac < 1.0 and not _qat_enabled:
+            if max_wallclock_ms is not None:
+                frac_done = elapsed_ms / max_wallclock_ms
+            else:
+                frac_done = step / args.iterations
+            if frac_done >= args.qat_start_frac:
+                _qat_enabled = True
+                log0(f"qat:enabled step:{step} frac_done:{frac_done:.3f}")
+
         scale = lr_mul(step, elapsed_ms)
         zero_grad_all()
         train_loss = torch.zeros((), device=device)
@@ -1033,6 +1243,12 @@ def main() -> None:
             opt.step()
         zero_grad_all()
 
+        # EMA update: blend current weights into the running average.
+        if ema_params is not None:
+            with torch.no_grad():
+                for name, p in base_model.named_parameters():
+                    ema_params[name].mul_(args.ema_decay).add_(p.detach(), alpha=1.0 - args.ema_decay)
+
         step += 1
         approx_training_time_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
         should_log_train = (
@@ -1059,6 +1275,13 @@ def main() -> None:
         f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB"
     )
 
+    # Swap in EMA weights for final evaluation and serialization.
+    if ema_params is not None:
+        log0("ema:loading averaged weights for evaluation")
+        with torch.no_grad():
+            for name, p in base_model.named_parameters():
+                p.copy_(ema_params[name])
+
     # -----------------------------
     # SERIALIZATION + ROUNDTRIP VALIDATION
     # -----------------------------
@@ -1077,25 +1300,37 @@ def main() -> None:
     quant_buf = io.BytesIO()
     torch.save(quant_obj, quant_buf)
     quant_raw = quant_buf.getvalue()
-    quant_blob = zlib.compress(quant_raw, level=9)
+    # Use zstd-22 if available (10% better compression), fall back to zlib-9.
+    if _USE_ZSTD:
+        quant_blob = zstd.ZstdCompressor(level=22).compress(quant_raw)
+        compress_label = "zstd-22"
+    else:
+        quant_blob = zlib.compress(quant_raw, level=9)
+        compress_label = "zlib-9"
     quant_raw_bytes = len(quant_raw)
+    artifact_ext = "ptz"  # same extension regardless of compressor
     if master_process:
-        with open("final_model.int8.ptz", "wb") as f:
+        with open(f"final_model.int8.{artifact_ext}", "wb") as f:
             f.write(quant_blob)
-        quant_file_bytes = os.path.getsize("final_model.int8.ptz")
+        quant_file_bytes = os.path.getsize(f"final_model.int8.{artifact_ext}")
         code_bytes = len(code.encode("utf-8"))
         ratio = quant_stats["baseline_tensor_bytes"] / max(quant_stats["int8_payload_bytes"], 1)
         log0(
-            f"Serialized model int8+zlib: {quant_file_bytes} bytes "
+            f"Serialized model int8+{compress_label}: {quant_file_bytes} bytes "
             f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
         )
-        log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
+        log0(f"Total submission size int8+{compress_label}: {quant_file_bytes + code_bytes} bytes")
 
     if distributed:
         dist.barrier()
-    with open("final_model.int8.ptz", "rb") as f:
+    with open(f"final_model.int8.{artifact_ext}", "rb") as f:
         quant_blob_disk = f.read()
-    quant_state = torch.load(io.BytesIO(zlib.decompress(quant_blob_disk)), map_location="cpu")
+    # Decompress with whichever algorithm was used.
+    if _USE_ZSTD:
+        quant_decompressed = zstd.ZstdDecompressor().decompress(quant_blob_disk)
+    else:
+        quant_decompressed = zlib.decompress(quant_blob_disk)
+    quant_state = torch.load(io.BytesIO(quant_decompressed), map_location="cpu")
     base_model.load_state_dict(dequantize_state_dict_int8(quant_state), strict=True)
     torch.cuda.synchronize()
     t_qeval = time.perf_counter()
@@ -1110,6 +1345,7 @@ def main() -> None:
         base_bytes_lut,
         has_leading_space_lut,
         is_boundary_token_lut,
+        base_model=base_model,
     )
     torch.cuda.synchronize()
     log0(
